@@ -59,8 +59,8 @@ class Report:
                 self.changed = True
                 mark = self.soup.new_tag("del" if op < 0 else "ins")
                 mark["data-pw-word"] = "removed" if op < 0 else "added"
-                line = "line-through" if op < 0 else "underline"
-                mark["style"] = f"color:red !important;text-decoration:{line} !important"
+                color, line = ("red", "line-through") if op < 0 else ("green", "underline")
+                mark["style"] = f"color:{color} !important;text-decoration:{line} !important"
                 mark.string = value
                 target.append(mark)
             elif value:

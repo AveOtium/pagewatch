@@ -50,7 +50,12 @@ class ComparisonTests(unittest.TestCase):
         self.assertIn("lightblue", body.img["style"])
         self.assertEqual(body.p.find("del").text.strip(), "два")
         self.assertEqual(body.p.ins.text, "новый")
-        self.assertTrue(all("color:red" in n["style"] for n in body.select("[data-pw-word]")))
+        added = body.select_one('ins[data-pw-word="added"]')
+        removed = body.select_one('del[data-pw-word="removed"]')
+        self.assertIn("color:green !important", added["style"])
+        self.assertIn("text-decoration:underline", added["style"])
+        self.assertIn("color:red !important", removed["style"])
+        self.assertIn("text-decoration:line-through", removed["style"])
         body = document("<ul><li>one</li><li><b>two</b></li></ul>", "<ul><li>one</li></ul>").body
         self.assertEqual(body.select_one('[data-pw-change=removed] b').text, "two")
         self.assertIn("orange", body.ul.find_all("li")[1]["style"])
