@@ -1,0 +1,101 @@
+import random
+import unittest
+
+from bs4 import BeautifulSoup
+
+from comparison import compare
+from fetch import preprocess
+from words import word_changes
+
+
+def snapshot(html, url="https://example.org/news/"):
+    return preprocess(html, url)
+
+
+def document(before, after):
+    return BeautifulSoup(compare(snapshot(before), snapshot(after)), "html5lib")
+
+
+class ComparisonTests(unittest.TestCase):
+    def test_script_removal_precedes_persistence_and_positions(self):
+        baseline = snapshot('<script src="bad.js"></script><p>a<script>bad()</script>b</p>'
+                            '<svg><script>bad()</script></svg>')
+        self.assertNotIn("script", baseline.html)
+        self.assertNotIn("bad", baseline.html)
+        html = compare(baseline, snapshot("<p>ab</p><svg></svg>"))
+        self.assertNotIn("data-pw-", html)
+
+    def test_four_part_identity_and_both_replacement_copies(self):
+        for before, after in [
+            ('<i id="a">X</i>', '<i id="b">Y</i>'),
+            ('<i class="one">X</i>', '<i class="two">Y</i>'),
+            ("<i>X</i>", "<b>Y</b>"),
+        ]:
+            with self.subTest(after=after):
+                body = document(before, after).body
+                self.assertEqual([(n["data-pw-change"], n.text) for n in body.find_all(recursive=False)],
+                                 [("old", "X"), ("new", "Y")])
+                self.assertTrue(all("yellow" in n["style"] for n in body.find_all()))
+                self.assertIsNone(body.find(["del", "ins"]))
+        body = document('<i id="a"></i><i id="b"></i>', '<i id="b"></i><i id="a"></i>').body
+        self.assertEqual([n["data-pw-change"] for n in body.find_all("i")], ["old", "new"] * 2)
+        body = document('<p class="x y" title="old">a</p>', '<p class="y x" title="new">a</p>').body
+        self.assertEqual(body.p["title"], "new")
+        self.assertFalse(body.select("[data-pw-change]"))
+
+    def test_addition_deletion_text_styles_and_media(self):
+        body = document("<p>один два три</p>", "<p>один новый три</p><img src='a'>").body
+        self.assertEqual(body.img["data-pw-change"], "added")
+        self.assertIn("lightblue", body.img["style"])
+        self.assertEqual(body.p.find("del").text.strip(), "два")
+        self.assertEqual(body.p.ins.text, "новый")
+        self.assertTrue(all("color:red" in n["style"] for n in body.select("[data-pw-word]")))
+        body = document("<ul><li>one</li><li><b>two</b></li></ul>", "<ul><li>one</li></ul>").body
+        self.assertEqual(body.select_one('[data-pw-change=removed] b').text, "two")
+        self.assertIn("orange", body.ul.find_all("li")[1]["style"])
+        self.assertIsNone(document("<svg><text>1</text></svg>", "<svg><text>2</text></svg>").find("del"))
+
+    def test_mixed_content_compared_once_and_keeps_word_boundaries(self):
+        body = document("<p>A B C</p>", "<p>A <em>extra</em> B C</p>").body
+        self.assertEqual(body.em["data-pw-change"], "added")
+        self.assertIsNone(body.p.find(["del", "ins"]))
+        body = document("<p>до <b>раз</b> после</p>", "<p>до <b>два</b> после</p>").body
+        self.assertEqual([n.parent.name for n in body.select("[data-pw-word]")], ["b", "b"])
+        body = document("<div><img>старое<p>А</p></div>", "<div><img>новое<p>Б</p></div>").body
+        self.assertEqual([n.parent.name for n in body.select("[data-pw-word]")], ["p", "p"])
+
+    def test_assets_use_each_snapshot_base_and_report_is_static(self):
+        a = snapshot('<base href="/v1/"><p>X</p><img src="old.jpg">')
+        b = snapshot('<base href="../v2/"><link rel="stylesheet" href="app.css">'
+                     '<p onclick="bad()">X</p><video poster="p.jpg"><source src="clip.mp4"></video>'
+                     '<img srcset="a.jpg 1x, b.jpg 2x">', "https://cdn.test/final/index")
+        dom = BeautifulSoup(compare(a, b), "html5lib")
+        self.assertEqual(dom.base["href"], "https://cdn.test/v2/")
+        self.assertEqual(dom.link["href"], "https://cdn.test/v2/app.css")
+        self.assertEqual(dom.video.source["src"], "https://cdn.test/v2/clip.mp4")
+        self.assertEqual(dom.find("img", src=True)["src"], "https://example.org/v1/old.jpg")
+        self.assertIn("https://cdn.test/v2/b.jpg 2x", dom.find("img", srcset=True)["srcset"])
+        self.assertFalse(dom.find("script") or dom.select("[onclick]"))
+
+    def test_document_shell_and_title(self):
+        dom = document('<body class="old"><p>До</p>', '<body class="new"><p>После</p>')
+        self.assertEqual(len(dom.find_all("body")), 1)
+        self.assertEqual(dom.body["data-pw-change"], "new")
+        self.assertEqual(dom.body.section.text, "До")
+        dom = document("<title>Старый</title>", "<title>Новый</title>")
+        self.assertEqual(dom.title.text, "Новый")
+        self.assertEqual(dom.body.find("del").text, "Старый")
+
+    def test_shortest_word_script_against_independent_distance(self):
+        rng = random.Random(42)
+        for _ in range(200):
+            a, b = ([rng.choice("abcd") for _ in range(rng.randrange(14))] for _ in range(2))
+            distance = list(range(len(b) + 1))
+            for i, word in enumerate(a, 1):
+                prev, distance = distance, [i]
+                for j, other in enumerate(b, 1):
+                    distance.append(prev[j-1] if word == other else min(prev[j], distance[-1]) + 1)
+            chunks, = word_changes([" ".join(a)], [" ".join(b)])
+            cost = sum(len(s.split()) for op, s in chunks if op)
+            self.assertEqual(cost, distance[-1])
+            self.assertEqual("".join(s for op, s in chunks if op >= 0), " ".join(b))
