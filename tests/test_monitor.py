@@ -1,0 +1,198 @@
+import os
+import threading
+import time
+import unittest
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest.mock import patch
+
+from fastapi.testclient import TestClient
+
+from fetch import preprocess
+from main import create_app
+from monitor import Monitor
+from storage import Page, Revision, database, initialize, utcnow
+
+
+class Source(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/entry":
+            self.send_response(302)
+            self.send_header("Location", "/news/page")
+            self.end_headers()
+            return
+        self.send_response(self.server.status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.end_headers()
+        self.wfile.write(self.server.html.encode())
+
+    def log_message(self, *args):
+        pass
+
+
+@unittest.skipUnless(os.getenv("PAGEWATCH_TEST_DB") == "1", "Требуется тестовая БД PostgreSQL")
+class DatabaseTests(unittest.TestCase):
+    def setUp(self):
+        self.schema = "pw_" + uuid.uuid4().hex
+        self.params = database.connect_params.copy()
+        with database.connection_context():
+            database.execute_sql(f'CREATE SCHEMA "{self.schema}"')
+        database.init(database.database, **{**self.params, "options": f"-csearch_path={self.schema}"})
+        self.addCleanup(self.cleanup_schema)
+        initialize()
+        self.now = utcnow()
+        self.worker = Monitor(fetch=lambda url: preprocess("<p>До</p>", url), clock=lambda: self.now)
+
+    def cleanup_schema(self):
+        database.init(database.database, **self.params)
+        # Remove our extra test-only parameter if absent from the original DSN.
+        if "options" not in self.params:
+            database.connect_params.pop("options", None)
+        with database.connection_context():
+            database.execute_sql(f'DROP SCHEMA "{self.schema}" CASCADE')
+
+    def test_cold_start_capacity_failure_recovery_and_repeated_registration(self):
+        with patch("monitor.QUEUE_LIMIT", 2), patch("monitor.CHECK_INTERVAL_SECONDS", 10):
+            pages = [self.worker.register(f"https://example.org/{i}") for i in range(3)]
+            self.assertEqual(self.worker.run_batch(), 0)
+            self.now += timedelta(days=1)
+            restarted = Monitor(self.worker.fetch, clock=lambda: self.now)
+            self.assertEqual(restarted.run_batch(), 2)
+            with database.connection_context():
+                rows = list(Page.select().order_by(Page.id))
+                self.assertEqual([r.next_check_at for r in rows[:2]], [self.now + timedelta(seconds=20)] * 2)
+                self.assertIsNone(rows[2].report)
+            self.assertEqual(restarted.run_batch(), 1)
+            self.assertEqual(restarted.run_batch(), 0)
+            with database.connection_context():
+                page = Page.get_by_id(pages[2]["id"])
+                self.assertEqual(page.next_check_at, self.now + timedelta(seconds=10))
+            self.now += timedelta(seconds=10)
+            def fail(url):
+                raise ValueError("Источник недоступен")
+            restarted.fetch = fail
+            self.assertEqual(restarted.run_batch(), 1)
+            with database.connection_context():
+                failed = Page.get_by_id(page.id)
+                self.assertEqual((failed.last_written_at, failed.report, failed.dom),
+                                 (page.last_written_at, page.report, page.dom))
+                self.assertGreater(failed.next_check_at, self.now)
+                self.assertIn("недоступен", failed.last_error)
+            self.assertEqual(restarted.register(page.url)["id"], page.id)
+            self.now += timedelta(seconds=10)
+            restarted.fetch = lambda url: preprocess("<p>После</p>", url)
+            while restarted.run_batch():
+                pass
+            with database.connection_context():
+                repaired = Page.get_by_id(page.id)
+                self.assertIsNone(repaired.last_error)
+                self.assertIn("<del ", Revision.get(Revision.page == page.id).report)
+                self.assertEqual(repaired.last_written_at, self.now)
+
+    def test_history_only_for_changes_and_exact_sources(self):
+        url = "https://example.org/history"
+        content = "<p>А</p><script>private()</script>"
+        self.worker.fetch = lambda url: preprocess(content, url)
+        page_id = self.worker.register(url)["id"]
+        with database.connection_context():
+            for content in ["<p>А</p><script>changed()</script>", "<p>Б</p>", "<p>Б</p>", "<p>А</p>"]:
+                self.now += timedelta(seconds=1)
+                self.worker.check(page_id, timedelta(hours=1))
+            rows = list(Revision.select().where(Revision.page == page_id).order_by(Revision.id))
+            self.assertEqual([(r.before_source, r.after_source) for r in rows],
+                             [("<p>А</p>", "<p>Б</p>"), ("<p>Б</p>", "<p>А</p>")])
+            self.assertIn("data-pw-word", rows[0].report)
+            self.assertEqual(Page.get_by_id(page_id).source_html, content)
+
+    def test_upgrade_archives_legacy_change_once(self):
+        url = "https://example.org/legacy"
+        page_id = self.worker.register(url)["id"]
+        with database.connection_context():
+            Page.update(report='<p><ins data-pw-word="added">А</ins></p>').where(Page.id == page_id).execute()
+            database.execute_sql("ALTER TABLE pagewatch_page DROP COLUMN source_html")
+        initialize()
+        initialize()
+        with database.connection_context():
+            self.assertEqual(Revision.select().count(), 1)
+            row = Revision.get(Revision.page == page_id)
+            self.assertIsNone(row.before_source)
+            self.assertIsNone(row.after_source)
+            self.assertIn("data-pw-word", row.report)
+
+    def test_concurrent_baselines_and_single_worker(self):
+        url = "https://example.org/race"
+        barrier = threading.Barrier(2)
+        def simultaneous_fetch(url):
+            barrier.wait(timeout=5)
+            return preprocess("baseline", url)
+        self.worker.fetch = simultaneous_fetch
+        with ThreadPoolExecutor(2) as pool:
+            pages = list(pool.map(self.worker.register, [url, url]))
+        self.assertEqual(pages[0]["id"], pages[1]["id"])
+        self.now += timedelta(days=1)
+        started, finish = threading.Event(), threading.Event()
+        def slow_fetch(url):
+            started.set()
+            finish.wait(timeout=5)
+            return preprocess("updated", url)
+        self.worker.fetch = slow_fetch
+        with ThreadPoolExecutor(1) as pool:
+            batch = pool.submit(self.worker.run_batch)
+            try:
+                self.assertTrue(started.wait(timeout=5))
+                self.assertEqual(Monitor(clock=lambda: self.now).run_batch(), 0)
+            finally:
+                finish.set()
+            self.assertEqual(batch.result(), 1)
+
+    def test_api_download_automatic_recheck_and_report(self):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Source)
+        server.status, server.html = 200, "<p>Было</p><script>secret()</script>"
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        origin = f"http://127.0.0.1:{server.server_port}"
+        monitor = Monitor(clock=lambda: self.now)
+        with patch.dict(os.environ, {"NO_PROXY": "127.0.0.1"}), TestClient(create_app(monitor)) as api:
+            created = api.post("/pages", json={"url": origin + "/entry"})
+            self.assertEqual(created.status_code, 201, created.text)
+            info = created.json()
+            url = f"/pages/{info['id']}"
+            self.assertEqual(api.get(url + "/report").status_code, 409)
+            with database.connection_context():
+                self.assertNotIn("secret", Page.get_by_id(info["id"]).dom)
+            server.html = '<link rel="stylesheet" href="news.css"><p>Стало</p>'
+            self.now += timedelta(hours=1)
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                response = api.get(url + "/report")
+                if response.status_code == 200:
+                    break
+                time.sleep(0.05)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertIn(origin + "/news/news.css", response.text)
+            self.assertIn("Было", response.text)
+            self.assertIn("Стало", response.text)
+            self.assertIn("<ins ", response.text)
+            versions = api.get(url + "/versions").json()
+            self.assertEqual(len(versions), 1)
+            version = url + f"/versions/{versions[0]['id']}"
+            self.assertEqual(api.get(version + "/report").text, response.text)
+            self.assertEqual(api.get(version + "/source?side=before").text, "<p>Было</p>")
+            self.assertEqual(api.get(version + "/source").text, server.html)
+            self.assertEqual(api.get(url + "/source").text, server.html)
+            self.now += timedelta(hours=1)
+            deadline = time.monotonic() + 8
+            while api.get(url).json()["last_written_at"] == versions[0]["captured_at"]:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.05)
+            self.assertEqual(api.get(url + "/versions").json(), versions)
+            self.assertEqual(api.get(url + "/report").text, response.text)
+            self.assertNotEqual(info["last_written_at"], api.get(url).json()["last_written_at"])
+            self.assertEqual(api.get("/pages/999999").status_code, 404)
+            server.status = 503
+            self.assertEqual(api.post("/pages", json={"url": origin + "/broken"}).status_code, 502)
