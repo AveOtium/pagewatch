@@ -7,6 +7,9 @@ from urllib.parse import urljoin
 
 import httpx
 from bs4 import BeautifulSoup, Comment
+from webencodings import decode
+
+from source import without_scripts
 
 MAX_HTML_BYTES = 4 * 1024 * 1024
 
@@ -15,6 +18,7 @@ MAX_HTML_BYTES = 4 * 1024 * 1024
 class Snapshot:
     html: str
     base_url: str
+    source: str | None = None
 
 
 def absolute_srcset(value, base):
@@ -38,6 +42,8 @@ def absolute_srcset(value, base):
 
 def preprocess(source, final_url, encoding=None):
     soup = BeautifulSoup(source, "html5lib", from_encoding=encoding)
+    decoded = decode(source, soup.original_encoding or "utf-8")[0] if isinstance(source, bytes) else source
+    clean_source = without_scripts(decoded)
     for script in soup.find_all(lambda tag: tag.name.lower() == "script"):
         script.decompose()
     for comment in soup.find_all(string=lambda s: isinstance(s, Comment)):
@@ -67,7 +73,7 @@ def preprocess(source, final_url, encoding=None):
             node["sandbox"] = ""
         for attr, value in list(node.attrs.items()):
             key = attr.lower()
-            if key.startswith("on") or key in {"srcdoc", "data-pw-change", "data-pw-word"}:
+            if key.startswith("on") or key in {"srcdoc", "data-pw-change", "data-pw-word", "data-pw-from", "data-pw-to"}:
                 del node[attr]
             elif key in {"href", "xlink:href", "src", "poster", "background", "action", "formaction", "data"}:
                 if re.sub(r"[\x00-\x20]", "", value).lower().startswith(("javascript:", "vbscript:")):
@@ -78,7 +84,7 @@ def preprocess(source, final_url, encoding=None):
                     node[attr] = urljoin(base_url, value)
             elif key in {"srcset", "imagesrcset"}:
                 node[attr] = absolute_srcset(value, base_url)
-    return Snapshot(str(soup), base_url)
+    return Snapshot(str(soup), base_url, clean_source)
 
 
 def fetch_page(url):

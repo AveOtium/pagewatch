@@ -6,3 +6,4 @@ httpx[socks]>=0.27,<1
 beautifulsoup4>=4.12,<5
 html5lib==1.1
 diff-match-patch==20241021
+webencodings>=0.5.1,<1

@@ -1,14 +1,16 @@
 """Build a static HTML report by comparing matching positions in two DOMs."""
 
-from itertools import groupby, zip_longest
+from dataclasses import dataclass
+from itertools import groupby
 
 from bs4 import BeautifulSoup, Tag
 
+from alignment import aligned_children, identity
 from fetch import Snapshot
 from words import word_changes
 
 
-COLORS = {"added": "lightblue", "removed": "orange", "old": "yellow", "new": "yellow"}
+COLORS = {"added": "lightblue", "removed": "orange", "old": "yellow", "new": "yellow", "moved": "yellow"}
 CSP = ("script-src 'none'; object-src 'none'; form-action 'none'; "
        "frame-src http: https:; base-uri http: https:")
 OPAQUE_TEXT = {"style", "svg", "math", "video", "audio", "canvas", "object", "iframe",
@@ -16,13 +18,6 @@ OPAQUE_TEXT = {"style", "svg", "math", "video", "audio", "canvas", "object", "if
 PLAIN_TEXT = {"title", "textarea", "option"}
 MEDIA = {"img", "svg", "math", "audio", "video", "canvas", "picture", "iframe", "embed", "object"}
 LABELS = {"added": "Добавлен", "removed": "Удалён", "old": "До замены", "new": "После замены"}
-
-
-def identity(tag):
-    classes = tag.get("class", [])
-    if isinstance(classes, str):
-        classes = classes.split()
-    return tag.namespace, tag.name, tag.get("id"), frozenset(classes)
 
 
 def split_content(node):
@@ -40,7 +35,14 @@ def highlight(node, action):
     color = COLORS[action]
     node["data-pw-change"] = action
     node["style"] = (node.get("style", "") + f";background-color:{color} !important;"
-                     f"outline:2px solid {color} !important")
+                     f"--pw-fill:{color};background-blend-mode:multiply !important;"
+                     "border:2px solid #72541e !important;box-sizing:border-box !important;"
+                     "box-decoration-break:clone;-webkit-box-decoration-break:clone")
+    # Opaque child backgrounds must not cover the parent fill.
+    for child in node.find_all(True):
+        if not child.has_attr("data-pw-change"):
+            child["style"] = (child.get("style", "") + ";background-color:var(--pw-fill) !important;"
+                              "background-blend-mode:multiply !important")
     return node
 
 
@@ -48,11 +50,13 @@ class Report:
     def __init__(self, soup):
         self.soup = soup
         self.notes = soup.new_tag("aside")
+        self.changed = False
 
     def fragments(self, target, chunks):
         for op, group in groupby(chunks, key=lambda item: item[0]):
             value = "".join(text for _, text in group)
             if op:
+                self.changed = True
                 mark = self.soup.new_tag("del" if op < 0 else "ins")
                 mark["data-pw-word"] = "removed" if op < 0 else "added"
                 line = "line-through" if op < 0 else "underline"
@@ -72,14 +76,18 @@ class Report:
             archive.append(highlight(node.extract(), action))
             self.notes.append(archive)
 
-    def pair(self, parent, old, new, in_head, text_enabled):
+    def pair(self, parent, old, new, in_head, text_enabled, moved):
         if old is not None and new is not None and identity(old) == identity(new):
             self.merge(old, new, in_head, text_enabled)
+            if moved:
+                self.changed = True
+                highlight(new, "moved")
             parent.append(new)
             return
+        self.changed = True
         if old is not None:
             action = "removed" if new is None else "old"
-            if in_head or old.name == "head":
+            if in_head or old.name in {"head", "meta", "base", "link", "style", "title"}:
                 self.note_node(old, action)
             else:
                 if old.name == "body":
@@ -87,7 +95,7 @@ class Report:
                 parent.append(highlight(old, action))
         if new is not None:
             action = "added" if old is None else "new"
-            if in_head or new.name == "head":
+            if in_head or new.name in {"head", "meta", "base", "link", "style", "title"}:
                 self.note_node(new, action)
             parent.append(highlight(new, action))
 
@@ -99,11 +107,17 @@ class Report:
         if not left and not right and (not text_enabled or before == after):
             return
         has_media = any(child.name in MEDIA for children in (left, right) for child in children)
+        pairs = list(aligned_children(left, right))
+        old_slots = [0] * len(before)
+        aligned_after = [after[0]]
+        for slot, (i, j, _) in enumerate(pairs, 1):
+            if i is not None:
+                old_slots[i + 1] = slot
+            aligned_after.append(after[j + 1] if j is not None else "")
         if text_enabled and not has_media and before != after:
-            slots = word_changes(before, after)
+            slots = word_changes(before, aligned_after, old_slots)
         else:
-            slots = [[(0, value)] for value in after]
-            slots.extend([] for _ in range(len(before) - len(after)))
+            slots = [[(0, value)] for value in aligned_after]
         if new.name in PLAIN_TEXT:
             if any(op for chunks in slots for op, _ in chunks):
                 entry = self.soup.new_tag("p")
@@ -113,13 +127,18 @@ class Report:
             return
         new.clear()
         self.fragments(new, slots[0])
-        for idx, (prior, current) in enumerate(zip_longest(left, right), 1):
-            self.pair(new, prior, current, in_head, text_enabled)
+        for idx, (i, j, moved) in enumerate(pairs, 1):
+            prior = left[i] if i is not None else None
+            current = right[j] if j is not None else None
+            if prior is not None and current is not None and i != j and identity(prior) == identity(current):
+                current["data-pw-from"], current["data-pw-to"] = str(i + 1), str(j + 1)
+            self.pair(new, prior, current, in_head, text_enabled, moved)
             self.fragments(new, slots[idx])
 
     def render(self, old, base_url):
         root = self.soup.html
         if identity(old.html) != identity(root):
+            self.changed = True
             prior = old.body.extract()
             prior.name = "section"
             root.body.insert(0, highlight(prior, "old"))
@@ -145,7 +164,19 @@ class Report:
         return "<!doctype html>\n" + str(root)
 
 
-def compare(old: Snapshot, new: Snapshot):
+@dataclass(frozen=True)
+class Comparison:
+    html: str
+    changed: bool
+
+
+def compare_result(old: Snapshot, new: Snapshot):
     previous = BeautifulSoup(old.html, "html5lib")
     current = BeautifulSoup(new.html, "html5lib")
-    return Report(current).render(previous, new.base_url)
+    report = Report(current)
+    html = report.render(previous, new.base_url)
+    return Comparison(html, report.changed)
+
+
+def compare(old: Snapshot, new: Snapshot):
+    return compare_result(old, new).html

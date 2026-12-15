@@ -5,9 +5,9 @@ import os
 from datetime import timedelta
 from threading import Event, Thread
 
-from comparison import compare
+from comparison import compare_result
 from fetch import Snapshot, fetch_page
-from storage import Page, database, initialize, page_status, utcnow
+from storage import Page, Revision, database, initialize, page_status, utcnow
 
 
 CHECK_INTERVAL_SECONDS = int(os.getenv("CHECK_INTERVAL_SECONDS", "3600"))
@@ -35,7 +35,7 @@ class Monitor:
         recorded = self.clock()
         with database.connection_context():
             # Concurrent registrations converge on the same baseline.
-            (Page.insert(url=url, base_url=snapshot.base_url, dom=snapshot.html,
+            (Page.insert(url=url, base_url=snapshot.base_url, dom=snapshot.html, source_html=snapshot.source,
                          created_at=recorded, last_written_at=recorded,
                          next_check_at=recorded + timedelta(seconds=CHECK_INTERVAL_SECONDS))
              .on_conflict_ignore().as_rowcount().execute())
@@ -45,18 +45,24 @@ class Monitor:
         page = Page.get_by_id(page_id)
         try:
             current = self.fetch(page.url)
-            html = compare(Snapshot(page.dom, page.base_url), current)
+            result = compare_result(Snapshot(page.dom, page.base_url), current)
         except Exception as error:
             log.warning("Ошибка проверки страницы %s: %s", page_id, error)
+            result = None
             updates = {"last_error": str(error).replace("\0", "")[:2000]}
         else:
             updates = {"dom": current.html, "base_url": current.base_url,
-                       "report": html, "last_error": None}
+                       "source_html": current.source, "last_error": None}
         finished = self.clock()
         if updates["last_error"] is None:
             updates["last_written_at"] = finished
-        Page.update(**updates, last_attempt_at=finished, next_check_at=finished + interval
-                    ).where(Page.id == page_id).execute()
+        with database.atomic():
+            if result is not None and result.changed:
+                Revision.create(page=page.id, previous_at=page.last_written_at, captured_at=finished,
+                                before_source=page.source_html, after_source=current.source, report=result.html)
+                updates["report"] = None  # The latest changed report is now in the history.
+            Page.update(**updates, last_attempt_at=finished, next_check_at=finished + interval
+                        ).where(Page.id == page_id).execute()
 
     def run_batch(self):
         with database.connection_context():

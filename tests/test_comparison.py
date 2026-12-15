@@ -3,7 +3,7 @@ import unittest
 
 from bs4 import BeautifulSoup
 
-from comparison import compare
+from comparison import compare, compare_result
 from fetch import preprocess
 from words import word_changes
 
@@ -38,7 +38,8 @@ class ComparisonTests(unittest.TestCase):
                 self.assertTrue(all("yellow" in n["style"] for n in body.find_all()))
                 self.assertIsNone(body.find(["del", "ins"]))
         body = document('<i id="a"></i><i id="b"></i>', '<i id="b"></i><i id="a"></i>').body
-        self.assertEqual([n["data-pw-change"] for n in body.find_all("i")], ["old", "new"] * 2)
+        self.assertEqual([n["id"] for n in body.find_all("i")], ["b", "a"])
+        self.assertEqual(len(body.select('[data-pw-change="moved"]')), 1)
         body = document('<p class="x y" title="old">a</p>', '<p class="y x" title="new">a</p>').body
         self.assertEqual(body.p["title"], "new")
         self.assertFalse(body.select("[data-pw-change]"))
@@ -85,6 +86,43 @@ class ComparisonTests(unittest.TestCase):
         dom = document("<title>Старый</title>", "<title>Новый</title>")
         self.assertEqual(dom.title.text, "Новый")
         self.assertEqual(dom.body.find("del").text, "Старый")
+
+    def test_insertions_before_article_and_anonymous_list_items(self):
+        links = '<link rel="stylesheet" href="one.css"><link rel="stylesheet" href="print.css">'
+        article = '<div id="page" class="page"><p>Старое слово</p></div>'
+        old = snapshot('<body><main>' + links + article)
+        new = snapshot('<body><main><meta name="one"><meta name="two">' + links +
+                       article.replace("Старое", "Новое"))
+        result = compare_result(old, new)
+        doc = BeautifulSoup(result.html, "html5lib")
+        self.assertTrue(result.changed)
+        self.assertEqual(len(doc.select("#page")), 1)
+        box = doc.select_one("#page")
+        self.assertFalse(box.has_attr("data-pw-change"))
+        self.assertEqual((box["data-pw-from"], box["data-pw-to"]), ("3", "5"))
+        self.assertEqual((box.find("del").text, box.ins.text), ("Старое", "Новое"))
+        ls = document("<ul><li>A</li><li>B</li></ul>", "<ul><li>X</li><li>A</li><li>B</li></ul>")
+        self.assertEqual([(n.text, n.get("data-pw-change")) for n in ls.select("li")],
+                         [("X", "added"), ("A", None), ("B", None)])
+
+    def test_change_signal_and_script_free_source(self):
+        clean = "<!DOCTYPE html>\r\n<!-- keep --> <P CLASS='a'>До</P>"
+        a = snapshot(clean + "<ScRiPt src='x'>xx()</sCRipt>")
+        self.assertEqual(a.source, clean)
+        self.assertFalse(compare_result(a, snapshot(clean + "<script>other()</script>")).changed)
+        self.assertFalse(compare_result(snapshot("<p>a b"), snapshot("<p>a   b")).changed)
+        self.assertTrue(compare_result(a, snapshot(clean.replace("До", "После"))).changed)
+        self.assertEqual(snapshot('<textarea>&lt;script>literal</textarea><script>1').source,
+                         '<textarea>&lt;script>literal</textarea>')
+
+    def test_dom_fill_on_opaque_child_and_plain_word_marks(self):
+        body = document("<main></main>", '<main><div><b style="background:white!important">A</b></div></main>').body
+        self.assertIn("border:2px solid", body.main.div["style"])
+        self.assertIn("background-color:var(--pw-fill) !important", body.b["style"])
+        p = document("<p>A B</p>", "<p>A C</p>").p
+        self.assertNotIn("style", p.attrs)
+        self.assertFalse(p.select("[data-pw-change]"))
+        self.assertTrue(all("border:" not in n["style"] for n in p.select("[data-pw-word]")))
 
     def test_shortest_word_script_against_independent_distance(self):
         rng = random.Random(42)

@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 from fetch import preprocess
 from main import create_app
 from monitor import Monitor
-from storage import Page, database, initialize, utcnow
+from storage import Page, Revision, database, initialize, utcnow
 
 
 class Source(BaseHTTPRequestHandler):
@@ -88,8 +88,38 @@ class DatabaseTests(unittest.TestCase):
             with database.connection_context():
                 repaired = Page.get_by_id(page.id)
                 self.assertIsNone(repaired.last_error)
-                self.assertIn("<del ", repaired.report)
+                self.assertIn("<del ", Revision.get(Revision.page == page.id).report)
                 self.assertEqual(repaired.last_written_at, self.now)
+
+    def test_history_only_for_changes_and_exact_sources(self):
+        url = "https://example.org/history"
+        content = "<p>А</p><script>private()</script>"
+        self.worker.fetch = lambda url: preprocess(content, url)
+        page_id = self.worker.register(url)["id"]
+        with database.connection_context():
+            for content in ["<p>А</p><script>changed()</script>", "<p>Б</p>", "<p>Б</p>", "<p>А</p>"]:
+                self.now += timedelta(seconds=1)
+                self.worker.check(page_id, timedelta(hours=1))
+            rows = list(Revision.select().where(Revision.page == page_id).order_by(Revision.id))
+            self.assertEqual([(r.before_source, r.after_source) for r in rows],
+                             [("<p>А</p>", "<p>Б</p>"), ("<p>Б</p>", "<p>А</p>")])
+            self.assertIn("data-pw-word", rows[0].report)
+            self.assertEqual(Page.get_by_id(page_id).source_html, content)
+
+    def test_upgrade_archives_legacy_change_once(self):
+        url = "https://example.org/legacy"
+        page_id = self.worker.register(url)["id"]
+        with database.connection_context():
+            Page.update(report='<p><ins data-pw-word="added">А</ins></p>').where(Page.id == page_id).execute()
+            database.execute_sql("ALTER TABLE pagewatch_page DROP COLUMN source_html")
+        initialize()
+        initialize()
+        with database.connection_context():
+            self.assertEqual(Revision.select().count(), 1)
+            row = Revision.get(Revision.page == page_id)
+            self.assertIsNone(row.before_source)
+            self.assertIsNone(row.after_source)
+            self.assertIn("data-pw-word", row.report)
 
     def test_concurrent_baselines_and_single_worker(self):
         url = "https://example.org/race"
@@ -148,6 +178,20 @@ class DatabaseTests(unittest.TestCase):
             self.assertIn("Было", response.text)
             self.assertIn("Стало", response.text)
             self.assertIn("<ins ", response.text)
+            versions = api.get(url + "/versions").json()
+            self.assertEqual(len(versions), 1)
+            version = url + f"/versions/{versions[0]['id']}"
+            self.assertEqual(api.get(version + "/report").text, response.text)
+            self.assertEqual(api.get(version + "/source?side=before").text, "<p>Было</p>")
+            self.assertEqual(api.get(version + "/source").text, server.html)
+            self.assertEqual(api.get(url + "/source").text, server.html)
+            self.now += timedelta(hours=1)
+            deadline = time.monotonic() + 8
+            while api.get(url).json()["last_written_at"] == versions[0]["captured_at"]:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.05)
+            self.assertEqual(api.get(url + "/versions").json(), versions)
+            self.assertEqual(api.get(url + "/report").text, response.text)
             self.assertNotEqual(info["last_written_at"], api.get(url).json()["last_written_at"])
             self.assertEqual(api.get("/pages/999999").status_code, 404)
             server.status = 503

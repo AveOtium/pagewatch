@@ -15,7 +15,7 @@ def words(slots):
     return tokens
 
 
-def word_changes(before, after):
+def word_changes(before, after, old_slots=None):
     """Return ordered (operation, text) fragments for each child boundary."""
     old, new = words(before), words(after)
     alphabet = {}
@@ -33,6 +33,8 @@ def word_changes(before, after):
             if op == engine.DIFF_DELETE:
                 slot, gap, word = old[i]
                 # Anchor deletions between the surrounding words in the new DOM.
+                if old_slots is not None:
+                    slot = old_slots[slot]
                 lower = new[j - 1][0] if j else 0
                 upper = new[j][0] if j < len(new) else len(result) - 1
                 result[min(max(slot, lower), upper)].append((-1, gap + word))
