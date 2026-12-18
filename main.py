@@ -33,6 +33,15 @@ def create_app(monitor=None):
     api = FastAPI(title="Pagewatch", lifespan=lifespan)
     api.include_router(viewer_router)
 
+    @api.post("/scans/all", status_code=202, summary="Запустить проверку всех страниц")
+    def scan_all():
+        """Проверка идёт в фоне. newly_scheduled учитывает только перенесённые проверки."""
+        with database.connection_context():
+            now = monitor.clock()
+            count = (Page.update(next_check_at=now)
+                     .where(Page.next_check_at > now).execute())
+        return {"newly_scheduled": count}
+
     @api.post("/pages", status_code=201)
     def register(body: Registration):
         if body.url.username or body.url.password:
