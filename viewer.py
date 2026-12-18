@@ -8,6 +8,7 @@ from urllib.parse import urlsplit
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import FileResponse, HTMLResponse
 
+from fetch import comment_js
 from storage import Page, PageCheck, Revision, STATUS_FIELDS, database, page_status
 
 router = APIRouter()
@@ -104,10 +105,11 @@ def history(page_id: int, version: int | None = Query(None, ge=1), before: int |
         journal += f'<a class="action" href="{path}?before={entries[PAGE_SIZE-1].id}{keep}">Более ранние проверки →</a>'
     if selected:
         report_url = f"/pages/{page_id}/versions/{selected.id}/report"
+        sandbox = "" if comment_js() else "allow-scripts"
         preview = f"""<div class="report-head"><div><h2>Версия №{selected.id}</h2>
 <small>{timestamp(selected.captured_at)} UTC</small></div>
 <a class="action" href="{report_url}" target="_blank" rel="noopener">Открыть отдельно ↗</a></div>
-<iframe src="{report_url}" sandbox referrerpolicy="no-referrer" title="Отчёт версии {selected.id}"></iframe>"""
+<iframe src="{report_url}" sandbox="{sandbox}" referrerpolicy="no-referrer" title="Отчёт версии {selected.id}"></iframe>"""
     else:
         preview = '<h2>Отчёт</h2><p class="empty">Первая версия отчёта появится при обнаружении изменений.</p>'
     return screen(urlsplit(url).netloc, f"""<a class="back" href="/">← Все страницы</a>

@@ -1,4 +1,4 @@
-"""Build a static HTML report by comparing matching positions in two DOMs."""
+"""Build an HTML report by comparing matching positions in two DOMs."""
 
 from dataclasses import dataclass
 from itertools import groupby
@@ -6,13 +6,16 @@ from itertools import groupby
 from bs4 import BeautifulSoup, Comment, Tag
 
 from alignment import aligned_children, identity
-from fetch import Snapshot
+from fetch import Snapshot, comment_js
 from words import word_changes
 
 
 COLORS = {"added": "lightblue", "removed": "orange", "old": "yellow", "new": "yellow", "moved": "yellow"}
-CSP = ("script-src 'none'; object-src 'none'; form-action 'none'; "
-       "frame-src http: https:; base-uri http: https:")
+COMMON_CSP = ("object-src 'none'; form-action 'none'; connect-src 'none'; worker-src 'none'; "
+              "frame-src http: https:; base-uri http: https:")
+STATIC_CSP = "script-src 'none'; " + COMMON_CSP
+INTERACTIVE_CSP = "script-src 'unsafe-inline' http: https:; " + COMMON_CSP
+INTERACTIVE_PREFIX = "<!doctype html>\n<!-- pagewatch: interactive -->\n"
 OPAQUE_TEXT = {"style", "svg", "math", "video", "audio", "canvas", "object", "iframe",
                "picture", "embed", "template", "noscript", "noembed", "noframes", "xmp", "plaintext"}
 PLAIN_TEXT = {"title", "textarea", "option"}
@@ -135,7 +138,7 @@ class Report:
             self.pair(new, prior, current, in_head, text_enabled, moved)
             self.fragments(new, slots[idx])
 
-    def render(self, old, base_url, comments):
+    def render(self, old, base_url, ignored):
         root = self.soup.html
         if identity(old.html) != identity(root):
             self.changed = True
@@ -153,20 +156,25 @@ class Report:
         for base in head.find_all("base"):
             base.decompose()
         head.insert(0, self.soup.new_tag("base", href=base_url))
-        meta = self.soup.new_tag("meta", attrs={"http-equiv": "Content-Security-Policy", "content": CSP})
+        interactive = not comment_js()
+        policy = INTERACTIVE_CSP if interactive else STATIC_CSP
+        meta = self.soup.new_tag("meta", attrs={"http-equiv": "Content-Security-Policy", "content": policy})
         head.insert(0, meta)
         head.insert(0, self.soup.new_tag("meta", charset="utf-8"))
-        for parent, following, comment in comments:
+        for parent, sibling, following, node in ignored:
+            if sibling is not None and sibling.parent is parent:
+                following = sibling
             if following is not None and following.parent is parent:
-                following.insert_before(comment)
+                following.insert_before(node)
             else:
-                parent.append(comment)
+                parent.append(node)
         if self.notes.contents:
             title = self.soup.new_tag("h2")
             title.string = "Изменения служебных элементов и текстовых полей"
             self.notes.insert(0, title)
             root.body.append(self.notes)
-        return "<!doctype html>\n" + str(root)
+        prefix = INTERACTIVE_PREFIX if interactive else "<!doctype html>\n"
+        return prefix + str(root)
 
 
 @dataclass(frozen=True)
@@ -175,21 +183,31 @@ class Comparison:
     changed: bool
 
 
-def detach_comments(soup):
-    # Keep comments out of both sibling matching and word-level comparison.
-    comments = []
-    for comment in soup.find_all(string=lambda item: isinstance(item, Comment)):
-        comments.append((comment.parent, comment.find_next_sibling(True), comment.extract()))
-    return comments
+def detach_ignored(soup, *, previous=False):
+    # Removed blocks are included in the report, but must never run old handlers.
+    if previous:
+        for tag in soup.find_all(True):
+            for name in list(tag.attrs):
+                if name.lower().startswith("on"):
+                    del tag[name]
+    # Work backwards so adjacent scripts share a stable anchor after extraction.
+    nodes = [node for node in soup.descendants
+             if isinstance(node, Comment) or node.name == "script"]
+    ignored = []
+    for node in reversed(nodes):
+        if not previous:
+            ignored.append((node.parent, node.next_sibling, node.find_next_sibling(True), node))
+        node.extract()
+    return reversed(ignored)
 
 
 def compare_result(old: Snapshot, new: Snapshot):
     previous = BeautifulSoup(old.html, "html5lib")
     current = BeautifulSoup(new.html, "html5lib")
-    detach_comments(previous)
-    comments = detach_comments(current)
+    detach_ignored(previous, previous=True)
+    ignored = detach_ignored(current)
     report = Report(current)
-    html = report.render(previous, new.base_url, comments)
+    html = report.render(previous, new.base_url, ignored)
     return Comparison(html, report.changed)
 
 

@@ -1,4 +1,4 @@
-"""Filter script ranges without reserializing the original HTML."""
+"""Comment out script ranges without reserializing the original HTML."""
 
 import re
 from html.parser import HTMLParser
@@ -9,14 +9,13 @@ def script_comment(markup):
     return " " + re.sub(r"-(?=-)", "&#45;", markup) + " "
 
 
-class ScriptFilter(HTMLParser):
+class ScriptCommenter(HTMLParser):
     CDATA_CONTENT_ELEMENTS = ("script", "style", "title", "textarea", "iframe", "xmp",
                               "noembed", "noframes", "plaintext")
 
-    def __init__(self, source, comment_scripts):
+    def __init__(self, source):
         super().__init__(convert_charrefs=False)
         self.source = source
-        self.comment_scripts = comment_scripts
         self.lines = [0] + [i + 1 for i, c in enumerate(source) if c == "\n"]
         self.parts = []
         self.cursor = 0
@@ -35,9 +34,8 @@ class ScriptFilter(HTMLParser):
             self.parts.append(self.source[self.cursor:self.script_start])
 
     def finish_script(self, end):
-        if self.comment_scripts:
-            markup = self.source[self.script_start:end]
-            self.parts.append(f"<!--{script_comment(markup)}-->")
+        markup = self.source[self.script_start:end]
+        self.parts.append(f"<!--{script_comment(markup)}-->")
         self.cursor = end
         self.script_start = None
 
@@ -56,8 +54,8 @@ class ScriptFilter(HTMLParser):
                 self.set_cdata_mode(tag)
 
 
-def without_scripts(source, *, comment_scripts=False):
-    parser = ScriptFilter(source, comment_scripts)
+def comment_out_scripts(source):
+    parser = ScriptCommenter(source)
     parser.feed(source)
     parser.close()
     if parser.script_start is not None:

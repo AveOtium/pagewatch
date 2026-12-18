@@ -20,27 +20,46 @@ def document(before, after):
 
 class ComparisonTests(unittest.TestCase):
     @patch.dict(os.environ, COMMENT_JS="false")
-    def test_script_removal_precedes_persistence_and_positions(self):
+    def test_scripts_preserved_but_ignored_for_positions_and_words(self):
         baseline = snapshot('<script src="bad.js"></script><p>a<script>bad()</script>b</p>'
                             '<svg><script>bad()</script></svg>')
-        self.assertNotIn("script", baseline.html)
-        self.assertNotIn("bad", baseline.html)
-        html = compare(baseline, snapshot("<p>ab</p><svg></svg>"))
-        self.assertNotIn("data-pw-", html)
+        legacy = snapshot("<p>ab</p><svg></svg>")
+        self.assertIn('<script src="https://example.org/news/bad.js"></script>', baseline.html)
+        self.assertFalse(compare_result(baseline, legacy).changed)
+        current = compare_result(legacy, baseline)
+        self.assertFalse(current.changed)
+        self.assertIn("a<script>bad()</script>b", current.html)
+        self.assertEqual(len(BeautifulSoup(current.html, "html5lib").find_all("script")), 3)
+        self.assertNotIn("data-pw-", current.html)
+
+    @patch.dict(os.environ, COMMENT_JS="false")
+    def test_only_new_scripts_and_handlers_can_run(self):
+        old = snapshot('<section onclick="old()">До<script>old()</script></section>')
+        new = snapshot('<script>one()</script><script>two()</script><title>T</title>'
+                       '<button onclick="show()">После</button>')
+        result = compare_result(old, new)
+        self.assertNotIn("old()", result.html)
+        doc = BeautifulSoup(result.html, "html5lib")
+        self.assertEqual([s.string for s in doc.find_all("script")], ["one()", "two()"])
+        self.assertEqual(doc.button["onclick"], "show()")
+        self.assertEqual(doc.button["data-pw-change"], "new")
 
     def test_js_comments_preserve_code_without_causing_changes(self):
         source = '<script src="file.js"></script><p>a<script>old()</script>b</p>'
         with patch.dict(os.environ):
             os.environ.pop("COMMENT_JS", None)
             plain = snapshot(source)
-            self.assertEqual(plain.source, "<p>ab</p>")
+            self.assertEqual(plain.source, source)
+            self.assertIn("<script>old()</script>", plain.html)
             os.environ["COMMENT_JS"] = "true"
             first = snapshot(source)
             second = snapshot(source.replace("old()", "updated()"))
             self.assertIn('<!-- <script src="file.js"></script> -->', first.source)
             self.assertIn('a<!-- <script>old()</script> -->b', first.source)
-            for before, after in [(plain, first), (first, second), (second, plain)]:
-                self.assertFalse(compare_result(before, after).changed)
+            legacy = snapshot("<p>ab</p>")
+            for before in (legacy, plain, first, second):
+                for after in (legacy, plain, first, second):
+                    self.assertFalse(compare_result(before, after).changed)
             result = compare(first, snapshot(source.replace("old()", "updated()").replace("b</p>", "c</p>")))
             doc = BeautifulSoup(result, "html5lib")
             self.assertIsNone(doc.script)
@@ -105,6 +124,7 @@ class ComparisonTests(unittest.TestCase):
         body = document("<div><img>старое<p>А</p></div>", "<div><img>новое<p>Б</p></div>").body
         self.assertEqual([n.parent.name for n in body.select("[data-pw-word]")], ["p", "p"])
 
+    @patch.dict(os.environ, COMMENT_JS="true")
     def test_assets_use_each_snapshot_base_and_report_is_static(self):
         a = snapshot('<base href="/v1/"><p>X</p><img src="old.jpg">')
         b = snapshot('<base href="../v2/"><link rel="stylesheet" href="app.css">'
@@ -146,15 +166,15 @@ class ComparisonTests(unittest.TestCase):
                          [("X", "added"), ("A", None), ("B", None)])
 
     @patch.dict(os.environ, COMMENT_JS="false")
-    def test_change_signal_and_script_free_source(self):
+    def test_change_signal_and_original_source(self):
         clean = "<!DOCTYPE html>\r\n<!-- keep --> <P CLASS='a'>До</P>"
         a = snapshot(clean + "<ScRiPt src='x'>xx()</sCRipt>")
-        self.assertEqual(a.source, clean)
+        self.assertEqual(a.source, clean + "<ScRiPt src='x'>xx()</sCRipt>")
         self.assertFalse(compare_result(a, snapshot(clean + "<script>other()</script>")).changed)
         self.assertFalse(compare_result(snapshot("<p>a b"), snapshot("<p>a   b")).changed)
         self.assertTrue(compare_result(a, snapshot(clean.replace("До", "После"))).changed)
         self.assertEqual(snapshot('<textarea>&lt;script>literal</textarea><script>1').source,
-                         '<textarea>&lt;script>literal</textarea>')
+                         '<textarea>&lt;script>literal</textarea><script>1')
 
     def test_dom_fill_on_opaque_child_and_plain_word_marks(self):
         body = document("<main></main>", '<main><div><b style="background:white!important">A</b></div></main>').body

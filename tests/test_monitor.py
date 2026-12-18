@@ -104,7 +104,8 @@ class DatabaseTests(unittest.TestCase):
                 self.worker.check(page_id, timedelta(hours=1))
             rows = list(Revision.select().where(Revision.page == page_id).order_by(Revision.id))
             self.assertEqual([(r.before_source, r.after_source) for r in rows],
-                             [("<p>А</p>", "<p>Б</p>"), ("<p>Б</p>", "<p>А</p>")])
+                             [("<p>А</p><script>changed()</script>", "<p>Б</p>"), ("<p>Б</p>", "<p>А</p>")])
+            self.assertNotIn("changed()", rows[0].report)
             self.assertIn("data-pw-word", rows[0].report)
             self.assertEqual(Page.get_by_id(page_id).source_html, content)
 
@@ -228,8 +229,8 @@ class DatabaseTests(unittest.TestCase):
             url = f"/pages/{info['id']}"
             self.assertEqual(api.get(url + "/report").status_code, 409)
             with database.connection_context():
-                self.assertNotIn("secret", Page.get_by_id(info["id"]).dom)
-            server.html = '<link rel="stylesheet" href="news.css"><p>Стало</p>'
+                self.assertIn("<script>secret()</script>", Page.get_by_id(info["id"]).dom)
+            server.html = '<link rel="stylesheet" href="news.css"><p>Стало</p><script>show()</script>'
             self.now += timedelta(hours=1)
             deadline = time.monotonic() + 8
             while time.monotonic() < deadline:
@@ -242,11 +243,21 @@ class DatabaseTests(unittest.TestCase):
             self.assertIn("Было", response.text)
             self.assertIn("Стало", response.text)
             self.assertIn("<ins ", response.text)
+            self.assertIn("<script>show()</script>", response.text)
+            self.assertNotIn("secret()", response.text)
+            self.assertIn("sandbox allow-scripts;", response.headers["content-security-policy"])
+            self.assertNotIn("allow-same-origin", response.headers["content-security-policy"])
+            preview = BeautifulSoup(api.get(f"/viewer/{info['id']}").text, "html.parser").iframe
+            self.assertEqual(preview["sandbox"], ["allow-scripts"])
+            with patch.dict(os.environ, COMMENT_JS="true"):
+                static = api.get(preview["src"])
+                self.assertIn("script-src 'none'", static.headers["content-security-policy"])
+                self.assertNotIn("allow-scripts", api.get(f"/viewer/{info['id']}").text)
             versions = api.get(url + "/versions").json()
             self.assertEqual(len(versions), 1)
             version = url + f"/versions/{versions[0]['id']}"
             self.assertEqual(api.get(version + "/report").text, response.text)
-            self.assertEqual(api.get(version + "/source?side=before").text, "<p>Было</p>")
+            self.assertEqual(api.get(version + "/source?side=before").text, "<p>Было</p><script>secret()</script>")
             self.assertEqual(api.get(version + "/source").text, server.html)
             self.assertEqual(api.get(url + "/source").text, server.html)
             self.now += timedelta(hours=1)
