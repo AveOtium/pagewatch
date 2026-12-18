@@ -1,5 +1,6 @@
 """Fetch static HTML and prepare a serializable, script-free DOM snapshot."""
 
+import os
 import re
 import time
 from dataclasses import dataclass
@@ -9,7 +10,7 @@ import httpx
 from bs4 import BeautifulSoup, Comment
 from webencodings import decode
 
-from source import without_scripts
+from source import script_comment, without_scripts
 
 MAX_HTML_BYTES = 4 * 1024 * 1024
 
@@ -43,11 +44,15 @@ def absolute_srcset(value, base):
 def preprocess(source, final_url, encoding=None):
     soup = BeautifulSoup(source, "html5lib", from_encoding=encoding)
     decoded = decode(source, soup.original_encoding or "utf-8")[0] if isinstance(source, bytes) else source
-    clean_source = without_scripts(decoded)
-    for script in soup.find_all(lambda tag: tag.name.lower() == "script"):
-        script.decompose()
+    comment_scripts = os.getenv("COMMENT_JS", "false").strip().lower() in {"1", "true", "yes", "on"}
+    clean_source = without_scripts(decoded, comment_scripts=comment_scripts)
     for comment in soup.find_all(string=lambda s: isinstance(s, Comment)):
         comment.extract()
+    for script in soup.find_all(lambda tag: tag.name.lower() == "script"):
+        if comment_scripts:
+            script.replace_with(Comment(script_comment(str(script))))
+        else:
+            script.decompose()
     # Convert obsolete framesets into ordinary static containers. Each external
     # frame then receives the same sandbox as a modern iframe.
     for frameset in soup.find_all("frameset"):

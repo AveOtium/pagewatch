@@ -1,7 +1,9 @@
+import os
 import random
 import unittest
+from unittest.mock import patch
 
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Comment
 
 from comparison import compare, compare_result
 from fetch import preprocess
@@ -17,6 +19,7 @@ def document(before, after):
 
 
 class ComparisonTests(unittest.TestCase):
+    @patch.dict(os.environ, COMMENT_JS="false")
     def test_script_removal_precedes_persistence_and_positions(self):
         baseline = snapshot('<script src="bad.js"></script><p>a<script>bad()</script>b</p>'
                             '<svg><script>bad()</script></svg>')
@@ -24,6 +27,38 @@ class ComparisonTests(unittest.TestCase):
         self.assertNotIn("bad", baseline.html)
         html = compare(baseline, snapshot("<p>ab</p><svg></svg>"))
         self.assertNotIn("data-pw-", html)
+
+    def test_js_comments_preserve_code_without_causing_changes(self):
+        source = '<script src="file.js"></script><p>a<script>old()</script>b</p>'
+        with patch.dict(os.environ):
+            os.environ.pop("COMMENT_JS", None)
+            plain = snapshot(source)
+            self.assertEqual(plain.source, "<p>ab</p>")
+            os.environ["COMMENT_JS"] = "true"
+            first = snapshot(source)
+            second = snapshot(source.replace("old()", "updated()"))
+            self.assertIn('<!-- <script src="file.js"></script> -->', first.source)
+            self.assertIn('a<!-- <script>old()</script> -->b', first.source)
+            for before, after in [(plain, first), (first, second), (second, plain)]:
+                self.assertFalse(compare_result(before, after).changed)
+            result = compare(first, snapshot(source.replace("old()", "updated()").replace("b</p>", "c</p>")))
+            doc = BeautifulSoup(result, "html5lib")
+            self.assertIsNone(doc.script)
+            self.assertNotIn("old()", result)
+            self.assertIn("updated()", doc.find(string=lambda s: isinstance(s, Comment) and "updated" in s))
+            self.assertEqual(doc.p.ins.text, "ac")
+            self.assertEqual(doc.p.find("del").text, "ab")
+
+    @patch.dict(os.environ, COMMENT_JS="1")
+    def test_script_comment_cannot_close_early(self):
+        page = snapshot('<p>ok</p><script>let msg = "--><b>hidden</b><!--";</script>'
+                        '<svg><script>svg()</script></svg><script>unfinished()')
+        for html in (page.source, page.html, compare(page, page)):
+            doc = BeautifulSoup(html, "html5lib")
+            self.assertIsNone(doc.find(["b", "script"]))
+            self.assertEqual(doc.get_text(strip=True), "ok")
+            self.assertIn("svg()", html)
+            self.assertIn("unfinished()", html)
 
     def test_four_part_identity_and_both_replacement_copies(self):
         for before, after in [
@@ -110,6 +145,7 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual([(n.text, n.get("data-pw-change")) for n in ls.select("li")],
                          [("X", "added"), ("A", None), ("B", None)])
 
+    @patch.dict(os.environ, COMMENT_JS="false")
     def test_change_signal_and_script_free_source(self):
         clean = "<!DOCTYPE html>\r\n<!-- keep --> <P CLASS='a'>До</P>"
         a = snapshot(clean + "<ScRiPt src='x'>xx()</sCRipt>")

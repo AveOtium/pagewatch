@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from itertools import groupby
 
-from bs4 import BeautifulSoup, Tag
+from bs4 import BeautifulSoup, Comment, Tag
 
 from alignment import aligned_children, identity
 from fetch import Snapshot
@@ -135,7 +135,7 @@ class Report:
             self.pair(new, prior, current, in_head, text_enabled, moved)
             self.fragments(new, slots[idx])
 
-    def render(self, old, base_url):
+    def render(self, old, base_url, comments):
         root = self.soup.html
         if identity(old.html) != identity(root):
             self.changed = True
@@ -156,6 +156,11 @@ class Report:
         meta = self.soup.new_tag("meta", attrs={"http-equiv": "Content-Security-Policy", "content": CSP})
         head.insert(0, meta)
         head.insert(0, self.soup.new_tag("meta", charset="utf-8"))
+        for parent, following, comment in comments:
+            if following is not None and following.parent is parent:
+                following.insert_before(comment)
+            else:
+                parent.append(comment)
         if self.notes.contents:
             title = self.soup.new_tag("h2")
             title.string = "Изменения служебных элементов и текстовых полей"
@@ -170,11 +175,21 @@ class Comparison:
     changed: bool
 
 
+def detach_comments(soup):
+    # Keep comments out of both sibling matching and word-level comparison.
+    comments = []
+    for comment in soup.find_all(string=lambda item: isinstance(item, Comment)):
+        comments.append((comment.parent, comment.find_next_sibling(True), comment.extract()))
+    return comments
+
+
 def compare_result(old: Snapshot, new: Snapshot):
     previous = BeautifulSoup(old.html, "html5lib")
     current = BeautifulSoup(new.html, "html5lib")
+    detach_comments(previous)
+    comments = detach_comments(current)
     report = Report(current)
-    html = report.render(previous, new.base_url)
+    html = report.render(previous, new.base_url, comments)
     return Comparison(html, report.changed)
 
 

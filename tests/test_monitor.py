@@ -92,6 +92,7 @@ class DatabaseTests(unittest.TestCase):
                 self.assertIn("<del ", Revision.get(Revision.page == page.id).report)
                 self.assertEqual(repaired.last_written_at, self.now)
 
+    @patch.dict(os.environ, COMMENT_JS="false")
     def test_history_only_for_changes_and_exact_sources(self):
         url = "https://example.org/history"
         content = "<p>А</p><script>private()</script>"
@@ -209,6 +210,7 @@ class DatabaseTests(unittest.TestCase):
                 finish.set()
             self.assertEqual(batch.result(), 1)
 
+    @patch.dict(os.environ, COMMENT_JS="false")
     def test_api_download_automatic_recheck_and_report(self):
         server = ThreadingHTTPServer(("127.0.0.1", 0), Source)
         server.status, server.html = 200, "<p>Было</p><script>secret()</script>"
