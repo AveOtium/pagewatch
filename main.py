@@ -12,6 +12,7 @@ from comparison import CSP, compare
 from fetch import Snapshot
 from monitor import Monitor
 from storage import Page, Revision, database, page_status
+from viewer import router as viewer_router
 
 
 class Registration(BaseModel):
@@ -30,6 +31,7 @@ def create_app(monitor=None):
             monitor.stop()
 
     api = FastAPI(title="Pagewatch", lifespan=lifespan)
+    api.include_router(viewer_router)
 
     @api.post("/pages", status_code=201)
     def register(body: Registration):

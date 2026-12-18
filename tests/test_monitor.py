@@ -9,11 +9,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
+from bs4 import BeautifulSoup
 
 from fetch import preprocess
 from main import create_app
 from monitor import Monitor
-from storage import Page, Revision, database, initialize, utcnow
+from storage import Page, PageCheck, Revision, database, initialize, utcnow
 
 
 class Source(BaseHTTPRequestHandler):
@@ -120,6 +121,67 @@ class DatabaseTests(unittest.TestCase):
             self.assertIsNone(row.before_source)
             self.assertIsNone(row.after_source)
             self.assertIn("data-pw-word", row.report)
+
+    def test_viewer_history_and_persisted_check_outcomes(self):
+        api = TestClient(create_app(self.worker))
+        self.addCleanup(api.close)
+        markup = "<p>А</p>"
+        self.worker.fetch = lambda url: preprocess(markup, url)
+        page_id = self.worker.register("https://example.org/view")["id"]
+        other_id = self.worker.register("https://example.org/other")["id"]
+        path = f"/viewer/{page_id}"
+
+        def doc(response):
+            self.assertEqual(response.status_code, 200, response.text)
+            return BeautifulSoup(response.text, "html.parser")
+
+        self.assertTrue(doc(api.get("/")).find("a", href=path))
+        self.assertIsNotNone(doc(api.get(path)).select_one('[data-status="pending"]'))
+        self.assertIsNone(api.get(f"/pages/{page_id}").json()["changed"])
+        with database.connection_context():
+            for markup in ("<p>Б</p>", "<p>В</p>", "<p>В</p>"):
+                self.now += timedelta(seconds=1)
+                self.worker.check(page_id, timedelta(hours=1))
+            revisions = list(Revision.select().order_by(Revision.id))
+            self.assertEqual(len(revisions), 2)
+        self.assertIs(api.get(f"/pages/{page_id}").json()["changed"], False)
+        history = doc(api.get(path))
+        self.assertEqual([s["data-status"] for s in history.select(".checks .badge")],
+                         ["same", "changed", "changed"])
+        older = history.select(".checks a")[-1]["href"]
+        preview = doc(api.get(older)).iframe
+        self.assertTrue(preview.has_attr("sandbox"))
+        html = doc(api.get(preview["src"]))
+        self.assertEqual(html.find("del").text, "А")
+        self.assertEqual(html.find("ins").text, "Б")
+        self.assertEqual(api.get(f"/viewer/{other_id}?version={revisions[0].id}").status_code, 404)
+        self.assertEqual(api.get("/viewer/999999").status_code, 404)
+        with database.connection_context(), patch.object(self.worker, "fetch", side_effect=ValueError("<bad>")):
+            self.worker.check(page_id, timedelta(hours=1))
+            self.assertEqual([c.changed for c in PageCheck.select().order_by(PageCheck.id)],
+                             [True, True, False, None])
+        failed = doc(api.get(path))
+        self.assertEqual(failed.select_one(".checks .badge")["data-status"], "error")
+        self.assertIsNone(failed.find("bad"))
+        self.assertIn("<bad>", failed.get_text())
+        self.assertIsNone(api.get(f"/pages/{page_id}").json()["changed"])
+
+    def test_journal_upgrade_recovers_archived_and_last_known_results_once(self):
+        url = "https://example.org/archive"
+        page_id = self.worker.register(url)["id"]
+        self.worker.fetch = lambda url: preprocess("<p>После</p>", url)
+        with database.connection_context():
+            for _ in range(2):
+                self.now += timedelta(seconds=1)
+                self.worker.check(page_id, timedelta(hours=1))
+            database.execute_sql("DROP TABLE pagewatch_check")
+        initialize()
+        initialize()
+        with database.connection_context():
+            checks = list(PageCheck.select().order_by(PageCheck.id))
+            self.assertEqual([c.changed for c in checks], [True, False])
+            self.assertEqual(checks[0].revision_id, Revision.get().id)
+            self.assertIsNone(checks[1].revision_id)
 
     def test_concurrent_baselines_and_single_worker(self):
         url = "https://example.org/race"

@@ -7,7 +7,7 @@ from threading import Event, Thread
 
 from comparison import compare_result
 from fetch import Snapshot, fetch_page
-from storage import Page, Revision, database, initialize, page_status, utcnow
+from storage import Page, PageCheck, Revision, database, initialize, page_status, utcnow
 
 
 CHECK_INTERVAL_SECONDS = int(os.getenv("CHECK_INTERVAL_SECONDS", "3600"))
@@ -57,10 +57,14 @@ class Monitor:
         if updates["last_error"] is None:
             updates["last_written_at"] = finished
         with database.atomic():
+            revision = None
             if result is not None and result.changed:
-                Revision.create(page=page.id, previous_at=page.last_written_at, captured_at=finished,
-                                before_source=page.source_html, after_source=current.source, report=result.html)
+                revision = Revision.create(page=page.id, previous_at=page.last_written_at, captured_at=finished,
+                                           before_source=page.source_html, after_source=current.source,
+                                           report=result.html)
                 updates["report"] = None  # The latest changed report is now in the history.
+            PageCheck.create(page=page.id, checked_at=finished, changed=result.changed if result else None,
+                             error=updates["last_error"], revision=revision)
             Page.update(**updates, last_attempt_at=finished, next_check_at=finished + interval
                         ).where(Page.id == page_id).execute()
 
