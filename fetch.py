@@ -1,5 +1,6 @@
-"""Fetch static HTML and prepare a serializable, script-free DOM snapshot."""
+"""Fetch static HTML and prepare a serializable DOM snapshot."""
 
+import os
 import re
 import time
 from dataclasses import dataclass
@@ -9,9 +10,19 @@ import httpx
 from bs4 import BeautifulSoup, Comment
 from webencodings import decode
 
-from source import without_scripts
+from source import comment_out_scripts, script_comment
+
+headers = {{
+    "User-Agent": "PageWatchBot/1.0 (https://github.com/AveOtium/pagewatch)",
+    "Accept": "text/html, application/xhtml+xml",
+    "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8"
+}}
 
 MAX_HTML_BYTES = 4 * 1024 * 1024
+
+
+def comment_js():
+    return os.getenv("COMMENT_JS", "false").strip().lower() in {"1", "true", "yes", "on"}
 
 
 @dataclass(frozen=True)
@@ -43,11 +54,13 @@ def absolute_srcset(value, base):
 def preprocess(source, final_url, encoding=None):
     soup = BeautifulSoup(source, "html5lib", from_encoding=encoding)
     decoded = decode(source, soup.original_encoding or "utf-8")[0] if isinstance(source, bytes) else source
-    clean_source = without_scripts(decoded)
-    for script in soup.find_all(lambda tag: tag.name.lower() == "script"):
-        script.decompose()
+    comment_scripts = comment_js()
+    saved_source = comment_out_scripts(decoded) if comment_scripts else decoded
     for comment in soup.find_all(string=lambda s: isinstance(s, Comment)):
         comment.extract()
+    if comment_scripts:
+        for script in soup.find_all("script"):
+            script.replace_with(Comment(script_comment(str(script))))
     # Convert obsolete framesets into ordinary static containers. Each external
     # frame then receives the same sandbox as a modern iframe.
     for frameset in soup.find_all("frameset"):
@@ -73,7 +86,9 @@ def preprocess(source, final_url, encoding=None):
             node["sandbox"] = ""
         for attr, value in list(node.attrs.items()):
             key = attr.lower()
-            if key.startswith("on") or key in {"srcdoc", "data-pw-change", "data-pw-word", "data-pw-from", "data-pw-to"}:
+            if (comment_scripts and key.startswith("on")) or key in {
+                "srcdoc", "data-pw-change", "data-pw-word", "data-pw-from", "data-pw-to"
+            }:
                 del node[attr]
             elif key in {"href", "xlink:href", "src", "poster", "background", "action", "formaction", "data"}:
                 if re.sub(r"[\x00-\x20]", "", value).lower().startswith(("javascript:", "vbscript:")):
@@ -84,13 +99,13 @@ def preprocess(source, final_url, encoding=None):
                     node[attr] = urljoin(base_url, value)
             elif key in {"srcset", "imagesrcset"}:
                 node[attr] = absolute_srcset(value, base_url)
-    return Snapshot(str(soup), base_url, clean_source)
+    return Snapshot(str(soup), base_url, saved_source)
 
 
 def fetch_page(url):
     deadline = time.monotonic() + 30
     with httpx.Client(follow_redirects=True, max_redirects=5, timeout=10) as client:
-        with client.stream("GET", url, headers={"Accept": "text/html, application/xhtml+xml"}) as response:
+        with client.stream("GET", url, headers=headers) as response:
             response.raise_for_status()
             media = response.headers.get("content-type", "").partition(";")[0].strip().lower()
             if media and media not in {"text/html", "application/xhtml+xml"}:

@@ -8,10 +8,11 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import HTMLResponse, PlainTextResponse
 from pydantic import BaseModel, HttpUrl
 
-from comparison import CSP, compare
-from fetch import Snapshot
+from comparison import INTERACTIVE_CSP, INTERACTIVE_PREFIX, STATIC_CSP, compare
+from fetch import Snapshot, comment_js
 from monitor import Monitor
 from storage import Page, Revision, database, page_status
+from viewer import router as viewer_router
 
 
 class Registration(BaseModel):
@@ -30,6 +31,16 @@ def create_app(monitor=None):
             monitor.stop()
 
     api = FastAPI(title="Pagewatch", lifespan=lifespan)
+    api.include_router(viewer_router)
+
+    @api.post("/scans/all", status_code=202, summary="Запустить проверку всех страниц")
+    def scan_all():
+        """Проверка идёт в фоне. newly_scheduled учитывает только перенесённые проверки."""
+        with database.connection_context():
+            now = monitor.clock()
+            count = (Page.update(next_check_at=now)
+                     .where(Page.next_check_at > now).execute())
+        return {"newly_scheduled": count}
 
     @api.post("/pages", status_code=201)
     def register(body: Registration):
@@ -49,7 +60,11 @@ def create_app(monitor=None):
         return result
 
     def html_response(content):
-        return HTMLResponse(content, headers={"Content-Security-Policy": "sandbox; " + CSP,
+        # Older reports have no interactive policy. Never upgrade them on read.
+        interactive = not comment_js() and content.startswith(INTERACTIVE_PREFIX)
+        policy = "sandbox allow-scripts; " + INTERACTIVE_CSP if interactive else "sandbox; " + STATIC_CSP
+        return HTMLResponse(content, headers={"Content-Security-Policy": policy,
+                                              "Referrer-Policy": "no-referrer",
                                               "X-Content-Type-Options": "nosniff"})
 
     def source_response(content):
