@@ -12,11 +12,11 @@ from webencodings import decode
 
 from source import comment_out_scripts, script_comment
 
-headers = {{
+headers = {
     "User-Agent": "PageWatchBot/1.0 (https://github.com/AveOtium/pagewatch)",
     "Accept": "text/html, application/xhtml+xml",
     "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8"
-}}
+}
 
 MAX_HTML_BYTES = 4 * 1024 * 1024
 
