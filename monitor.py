@@ -2,11 +2,12 @@
 
 import logging
 import os
+import time
 from datetime import timedelta
 from threading import Event, Thread
 
 from comparison import compare_result
-from fetch import Snapshot, fetch_page
+from fetch import FetchStopped, Snapshot, fetch_page
 from storage import Page, PageCheck, Revision, database, initialize, page_status, utcnow
 
 
@@ -20,7 +21,7 @@ log = logging.getLogger(__name__)
 
 
 class Monitor:
-    def __init__(self, fetch=fetch_page, clock=utcnow):
+    def __init__(self, fetch=None, clock=utcnow):
         self.fetch = fetch
         self.clock = clock
         self.stopping = Event()
@@ -31,7 +32,7 @@ class Monitor:
             existing = page_status(Page.url == url)
             if existing:
                 return existing
-        snapshot = self.fetch(url)
+        snapshot = self.fetch(url) if self.fetch else fetch_page(url, registering=True)
         recorded = self.clock()
         with database.connection_context():
             # Concurrent registrations converge on the same baseline.
@@ -43,11 +44,15 @@ class Monitor:
 
     def check(self, page_id, interval):
         page = Page.get_by_id(page_id)
+        started = time.monotonic()
         try:
-            current = self.fetch(page.url)
+            current = self.fetch(page.url) if self.fetch else fetch_page(page.url, stopping=self.stopping)
             result = compare_result(Snapshot(page.dom, page.base_url), current)
+        except FetchStopped:
+            return  # Leave the check due for the next startup.
         except Exception as error:
-            log.warning("Ошибка проверки страницы %s: %s", page_id, error)
+            log.warning("Ошибка проверки страницы %s (%s) за %.2f с: %s",
+                        page_id, page.url, time.monotonic() - started, error)
             result = None
             updates = {"last_error": str(error).replace("\0", "")[:2000]}
         else:

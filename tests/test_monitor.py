@@ -19,6 +19,12 @@ from storage import Page, PageCheck, Revision, database, initialize, utcnow
 
 class Source(BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path == "/pause" and self.server.failures:
+            self.server.failures -= 1
+            self.server.entered.set()
+            self.server.release.wait(5)
+            self.send_error(502)
+            return
         if self.path == "/entry":
             self.send_response(302)
             self.send_header("Location", "/news/page")
@@ -211,6 +217,52 @@ class DatabaseTests(unittest.TestCase):
                 finish.set()
             self.assertEqual(batch.result(), 1)
 
+    @patch.dict(os.environ, NO_PROXY="127.0.0.1")
+    @patch("fetch.RETRY_DELAYS", (0.01, 0.02))
+    def test_slow_check_keeps_api_available_and_logs_one_outcome(self):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Source)
+        server.status, server.html, server.failures = 200, "<p>А</p>", 0
+        server.entered, server.release = threading.Event(), threading.Event()
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.release.set)
+        url = f"http://127.0.0.1:{server.server_port}/pause"
+        monitor = Monitor(clock=lambda: self.now)
+        api = TestClient(create_app(monitor))
+        self.addCleanup(api.close)
+        page_id = monitor.register(url)["id"]
+        server.html, server.failures = "<p>Б</p>", 1
+        self.now += timedelta(hours=1)
+        with ThreadPoolExecutor(1) as pool:
+            batch = pool.submit(monitor.run_batch)
+            try:
+                self.assertTrue(server.entered.wait(3))
+                self.assertEqual(api.get("/docs").status_code, 200)
+                self.assertEqual(api.get(f"/pages/{page_id}").status_code, 200)
+                self.assertFalse(batch.done())
+            finally:
+                server.release.set()
+            self.assertEqual(batch.result(5), 1)
+        with database.connection_context():
+            self.assertEqual(PageCheck.select().count(), 1)
+            self.assertTrue(PageCheck.get().changed)
+            saved = Page.get_by_id(page_id)
+            server.failures = 3
+            self.now += timedelta(hours=1)
+            with self.assertLogs("monitor", "WARNING") as logs:
+                monitor.check(page_id, timedelta(hours=1))
+            self.assertIn(url, logs.output[0])
+            failed = Page.get_by_id(page_id)
+            self.assertEqual(failed.source_html, saved.source_html)
+            self.assertEqual(failed.last_written_at, saved.last_written_at)
+            self.assertIn("502", failed.last_error)
+            self.assertEqual(PageCheck.select().count(), 2)
+            self.assertEqual(Revision.select().count(), 1)
+
+    @patch("fetch.RETRY_DELAYS", ())
     @patch.dict(os.environ, COMMENT_JS="false")
     def test_api_download_automatic_recheck_and_report(self):
         server = ThreadingHTTPServer(("127.0.0.1", 0), Source)
