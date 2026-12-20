@@ -12,6 +12,12 @@ from webencodings import decode
 
 from source import comment_out_scripts, script_comment
 
+headers = {{
+    "User-Agent": "PageWatchBot/1.0 (https://github.com/AveOtium/pagewatch)",
+    "Accept": "text/html, application/xhtml+xml",
+    "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8"
+}}
+
 MAX_HTML_BYTES = 4 * 1024 * 1024
 
 
@@ -99,7 +105,7 @@ def preprocess(source, final_url, encoding=None):
 def fetch_page(url):
     deadline = time.monotonic() + 30
     with httpx.Client(follow_redirects=True, max_redirects=5, timeout=10) as client:
-        with client.stream("GET", url, headers={"Accept": "text/html, application/xhtml+xml"}) as response:
+        with client.stream("GET", url, headers=headers) as response:
             response.raise_for_status()
             media = response.headers.get("content-type", "").partition(";")[0].strip().lower()
             if media and media not in {"text/html", "application/xhtml+xml"}:
